@@ -169,3 +169,89 @@ func TestGraph_EvalP(t *testing.T) {
 		})
 	}
 }
+
+// TestGraph_EvalP_NullAndWildcard verifies that the dynamic filter-expression
+// path (the entql "Filter" entry point) renders NULL and wildcard conditions
+// the same way as the statically generated list/export predicates, instead of
+// diverging into "= NULL" or dropping the ESCAPE clause.
+func TestGraph_EvalP_NullAndWildcard(t *testing.T) {
+	g := &Schema{
+		Nodes: []*Node{
+			{
+				Type: "user",
+				NodeSpec: NodeSpec{
+					Table: "users",
+					ID:    &FieldSpec{Column: "uid"},
+				},
+				Fields: map[string]*FieldSpec{
+					"name": {Column: "name", Type: field.TypeString},
+				},
+			},
+		},
+	}
+
+	tests := []struct {
+		name      string
+		dialect   string
+		p         entql.P
+		wantQuery string
+		wantArgs  []any
+	}{
+		{
+			name:      "sqlite nil",
+			dialect:   dialect.SQLite,
+			p:         entql.FieldNil("name"),
+			wantQuery: "SELECT * FROM `users` WHERE `users`.`name` IS NULL",
+		},
+		{
+			name:      "postgres not nil",
+			dialect:   dialect.Postgres,
+			p:         entql.FieldNotNil("name"),
+			wantQuery: `SELECT * FROM "users" WHERE "users"."name" IS NOT NULL`,
+		},
+		{
+			name:      "sqlite escaped contains",
+			dialect:   dialect.SQLite,
+			p:         entql.FieldContains("name", "A_B"),
+			wantQuery: "SELECT * FROM `users` WHERE `users`.`name` LIKE ? ESCAPE ?",
+			wantArgs:  []any{"%A\\_B%", "\\"},
+		},
+		{
+			name:      "mysql escaped contains keeps default escaping",
+			dialect:   dialect.MySQL,
+			p:         entql.FieldContains("name", "A_B"),
+			wantQuery: "SELECT * FROM `users` WHERE `users`.`name` LIKE ?",
+			wantArgs:  []any{"%A\\_B%"},
+		},
+		{
+			name:      "postgres fold",
+			dialect:   dialect.Postgres,
+			p:         entql.FieldContainsFold("name", "A_B"),
+			wantQuery: `SELECT * FROM "users" WHERE "users"."name" ILIKE $1`,
+			wantArgs:  []any{"%a\\_b%"},
+		},
+		{
+			name:      "sqlite fold",
+			dialect:   dialect.SQLite,
+			p:         entql.FieldContainsFold("name", "A_B"),
+			wantQuery: "SELECT * FROM `users` WHERE LOWER(`users`.`name`) LIKE ? ESCAPE ?",
+			wantArgs:  []any{"%a\\_b%", "\\"},
+		},
+		{
+			name:      "mysql fold",
+			dialect:   dialect.MySQL,
+			p:         entql.FieldContainsFold("name", "A_B"),
+			wantQuery: "SELECT * FROM `users` WHERE `users`.`name` COLLATE utf8mb4_general_ci LIKE ?",
+			wantArgs:  []any{"%a\\_b%"},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			s := sql.Dialect(tt.dialect).Select().From(sql.Table("users"))
+			require.NoError(t, g.EvalP("user", tt.p, s))
+			query, args := s.Query()
+			require.Equal(t, tt.wantQuery, query)
+			require.Equal(t, tt.wantArgs, args)
+		})
+	}
+}

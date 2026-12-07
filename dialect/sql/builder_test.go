@@ -2057,8 +2057,98 @@ func TestEscapePatterns(t *testing.T) {
 
 	q, args = Select("*").From(Table("dataset")).
 		Where(Contains("title", "_第一")).Query()
-	require.Equal(t, "SELECT * FROM `dataset` WHERE `title` LIKE ?", q)
-	require.Equal(t, []any{"%\\_第一%"}, args)
+	require.Equal(t, "SELECT * FROM `dataset` WHERE `title` LIKE ? ESCAPE ?", q)
+	require.Equal(t, []any{"%\\_第一%", "\\"}, args)
+}
+
+// TestPredicateConsistencyAcrossPaths makes sure that the same condition, whether
+// it is rendered standalone or embedded in a dialect-aware query, produces the
+// same WHERE fragment and arguments. The list, export and dynamic-filter paths
+// all build predicates through these helpers, so any divergence here used to
+// produce different hit counts for the same keyword.
+func TestPredicateConsistencyAcrossPaths(t *testing.T) {
+	const keyword = "A_B"
+	builders := map[string]func() *Predicate{
+		"HasPrefix":     func() *Predicate { return HasPrefix("name", keyword) },
+		"HasSuffix":     func() *Predicate { return HasSuffix("name", keyword) },
+		"Contains":      func() *Predicate { return Contains("name", keyword) },
+		"HasPrefixFold": func() *Predicate { return HasPrefixFold("name", keyword) },
+		"HasSuffixFold": func() *Predicate { return HasSuffixFold("name", keyword) },
+		"ContainsFold":  func() *Predicate { return ContainsFold("name", keyword) },
+		"EqualFold":     func() *Predicate { return EqualFold("name", keyword) },
+	}
+	for _, d := range []string{"", dialect.MySQL, dialect.Postgres, dialect.SQLite} {
+		t.Run(d, func(t *testing.T) {
+			for name, build := range builders {
+				// Render the predicate through two distinct entry points that
+				// share the same dialect context: a predicate applied via
+				// Where, and the same predicate joined explicitly through a
+				// raw builder. Both represent the same condition built by the
+				// list, export and dynamic-filter call paths.
+				embedded := Dialect(d).Select("*").From(Table("users")).Where(build())
+				embeddedQuery, embeddedArgs := embedded.Query()
+
+				joined := Dialect(d).Select("*").From(Table("users")).Where(
+					P(func(b *Builder) {
+						b.Join(build())
+					}),
+				)
+				joinedQuery, joinedArgs := joined.Query()
+				require.Equal(t, embeddedQuery, joinedQuery, "%s query mismatch", name)
+				require.Equal(t, embeddedArgs, joinedArgs, "%s args mismatch", name)
+			}
+		})
+	}
+
+	// A predicate rendered without any dialect context defaults to the SQLite
+	// family and must keep the ESCAPE clause for patterns containing wildcards.
+	query, args := Contains("name", keyword).Query()
+	require.Equal(t, "`name` LIKE ? ESCAPE ?", query)
+	require.Equal(t, []any{"%A\\_B%", "\\"}, args)
+
+	query, args = ContainsFold("name", keyword).Query()
+	require.Equal(t, "LOWER(`name`) LIKE ? ESCAPE ?", query)
+	require.Equal(t, []any{"%a\\_b%", "\\"}, args)
+
+	// Dialect-specific rendering must be preserved verbatim.
+	query, args = Dialect(dialect.MySQL).Select("*").From(Table("users")).
+		Where(ContainsFold("name", keyword)).Query()
+	require.Equal(t, "SELECT * FROM `users` WHERE `name` COLLATE utf8mb4_general_ci LIKE ?", query)
+	require.Equal(t, []any{"%a\\_b%"}, args)
+
+	query, args = Dialect(dialect.Postgres).Select("*").From(Table("users")).
+		Where(ContainsFold("name", keyword)).Query()
+	require.Equal(t, `SELECT * FROM "users" WHERE "name" ILIKE $1`, query)
+	require.Equal(t, []any{"%a\\_b%"}, args)
+
+	query, args = Dialect(dialect.SQLite).Select("*").From(Table("users")).
+		Where(ContainsFold("name", keyword)).Query()
+	require.Equal(t, "SELECT * FROM `users` WHERE LOWER(`name`) LIKE ? ESCAPE ?", query)
+	require.Equal(t, []any{"%a\\_b%", "\\"}, args)
+}
+
+// TestNilPredicateUnified ensures NULL conditions always render as IS NULL /
+// IS NOT NULL regardless of the entry point, instead of "= NULL" / "<> NULL".
+func TestNilPredicateUnified(t *testing.T) {
+	for _, d := range []string{"", dialect.MySQL, dialect.Postgres, dialect.SQLite} {
+		t.Run(d, func(t *testing.T) {
+			query, args := EQ("name", nil).Query()
+			require.Equal(t, "`name` IS NULL", query)
+			require.Empty(t, args)
+
+			query, args = NEQ("name", nil).Query()
+			require.Equal(t, "`name` IS NOT NULL", query)
+			require.Empty(t, args)
+
+			query, _ = Dialect(d).Select("*").From(Table("users")).Where(EQ("name", nil)).Query()
+			require.Contains(t, query, "IS NULL")
+			require.NotContains(t, query, "= NULL")
+
+			query, _ = Dialect(d).Select("*").From(Table("users")).Where(NEQ("name", nil)).Query()
+			require.Contains(t, query, "IS NOT NULL")
+			require.NotContains(t, query, "<> NULL")
+		})
+	}
 }
 
 func TestReusePredicates(t *testing.T) {

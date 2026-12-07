@@ -868,6 +868,8 @@ func (p *Predicate) EQ(col string, arg any) *Predicate {
 	// A small optimization to avoid passing
 	// arguments when it can be avoided.
 	switch arg := arg.(type) {
+	case nil:
+		return p.IsNull(col)
 	case bool:
 		if arg {
 			return IsTrue(col)
@@ -902,6 +904,8 @@ func (p *Predicate) NEQ(col string, arg any) *Predicate {
 	// A small optimization to avoid passing
 	// arguments when it can be avoided.
 	switch arg := arg.(type) {
+	case nil:
+		return p.NotNull(col)
 	case bool:
 		if arg {
 			return IsFalse(col)
@@ -1195,7 +1199,13 @@ func (p *Predicate) escapedLike(col, left, right, word string) *Predicate {
 		w, escaped := escape(word)
 		b.Ident(col).WriteOp(OpLike)
 		b.Arg(left + w + right)
-		if p.dialect == dialect.SQLite && escaped {
+		// The empty dialect is rendered with the SQLite semantics
+		// (backtick quoting, "?" placeholders), so it must emit the
+		// explicit ESCAPE clause as well. Checking the dialect on the
+		// rendering builder (rather than the predicate itself) also
+		// keeps standalone predicates and predicates embedded in a
+		// query byte-identical.
+		if (b.dialect == "" || b.sqlite()) && escaped {
 			p.WriteString(" ESCAPE ").Arg("\\")
 		}
 	})
@@ -1220,7 +1230,7 @@ func (p *Predicate) escapedLikeFold(col, left, substr, right string) *Predicate 
 			f.Lower(col)
 			b.WriteString(f.String()).WriteString(" LIKE ")
 			b.Arg(left + strings.ToLower(w) + right)
-			if escaped {
+			if (b.dialect == "" || b.sqlite()) && escaped {
 				p.WriteString(" ESCAPE ").Arg("\\")
 			}
 		}
@@ -1255,20 +1265,20 @@ func ColumnsHasPrefix(col, prefixC string) *Predicate {
 // ColumnsHasPrefix appends a new predicate that checks if the given column begins with the other column (prefix).
 func (p *Predicate) ColumnsHasPrefix(col, prefixC string) *Predicate {
 	return p.Append(func(b *Builder) {
-		switch p.dialect {
+		switch b.dialect {
 		case dialect.MySQL:
 			b.Ident(col)
 			b.WriteOp(OpLike)
 			b.S("CONCAT(REPLACE(REPLACE(").Ident(prefixC).S(", '_', '\\_'), '%', '\\%'), '%')")
-		case dialect.Postgres, dialect.SQLite:
+		case dialect.Postgres, dialect.SQLite, "":
 			b.Ident(col)
 			b.WriteOp(OpLike)
 			b.S("(REPLACE(REPLACE(").Ident(prefixC).S(", '_', '\\_'), '%', '\\%') || '%')")
-			if p.dialect == dialect.SQLite {
+			if b.dialect != dialect.Postgres {
 				p.WriteString(" ESCAPE ").Arg("\\")
 			}
 		default:
-			b.AddError(fmt.Errorf("ColumnsHasPrefix: unsupported dialect: %q", p.dialect))
+			b.AddError(fmt.Errorf("ColumnsHasPrefix: unsupported dialect: %q", b.dialect))
 		}
 	})
 }
